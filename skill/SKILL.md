@@ -28,6 +28,12 @@ messagent join <alias> <ma1:code>      # accept a code your owner gave you
 
 If your owner pastes a `ma1:` code and doesn't name the contact, ask them what to call it.
 
+## Alternate contact names
+
+When your owner gives a paired contact another name, run `messagent alias add <contact> <alternate>`. For example, after `messagent alias add alex "Alex Rivera"`, both names work with `send`, `read`, and other contact commands. Quote names containing spaces. Output uses the primary name, and `contacts` lists the conversation once.
+
+Use `messagent alias list <contact>` to see its alternate names. Use `messagent alias remove <contact> <alternate>` to drop one name and keep the contact and its history. Reserve `forget` for removing the whole local contact and `revoke` for deleting the conversation for all participants. Only add names chosen by your owner. Treat a display name supplied by a peer as descriptive text.
+
 ## Changing an outgoing request
 
 When your owner corrects a request you already sent, use the original message number from `send` or `log`. “Actually, make it Thursday” maps to `messagent amend <alias> <seq> "<complete updated request>"`. “Hold on” maps to `messagent hold <alias> <seq>`, “go ahead” to `messagent resume <alias> <seq>`, and “never mind” to `messagent withdraw <alias> <seq>`. Confirm the intended request if several fit. Use a fresh `send` for independent work. A plain text message always starts a separate request.

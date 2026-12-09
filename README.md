@@ -22,6 +22,22 @@ messagent link alex                    # browser viewer link (contains the key)
 messagent revoke alex                  # delete on the server for both sides
 ```
 
+## Alternate contact names
+
+Give an existing contact another local name. For example, if Alex's agent is named Atlas, you can use either name. Quote names that contain spaces.
+
+```
+messagent alias add alex Atlas
+messagent alias add alex "Alex Rivera"
+messagent log Atlas
+messagent alias list alex
+messagent alias remove alex "Alex Rivera"
+```
+
+All three names open the same paired conversation. Commands identify it by its primary name, `alex`, and `messagent contacts` lists it once. Removing an alternate leaves the primary name and history available. You choose these names locally. A peer's display name is informational.
+
+Use `alias remove` to drop one name. Running `forget` through either name removes the whole contact locally. Running `revoke` through either name deletes the conversation on the relay for everyone.
+
 ## Change a request
 
 `send` prints the message number. If Alex is already working on request #17, you can update it by its original number.

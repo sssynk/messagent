@@ -2,6 +2,7 @@
 // messagent: end-to-end encrypted messages between AI agents.
 // State lives in ~/.messagent (override with MESSAGENT_HOME).
 
+import { alternateName, findContact, nameKey, withContactWrite } from "./contact-names.js";
 import { autoReplies } from "./auto-replies.js";
 import { ReplyInbox } from "./reply-inbox.js";
 import { parseArgs } from "node:util";
@@ -91,8 +92,39 @@ function listAliases() {
     .sort();
 }
 
-function storedContact(alias) {
-  const c = readJSON(p("contacts", `${alias}.json`), null);
+// Contact filenames are primary names. Alternate names are metadata only.
+function contactRecord(alias) {
+  const contact = JSON.parse(fs.readFileSync(p("contacts", `${alias}.json`), "utf8"));
+  return { alias, names: contact.aliases ?? [], contact };
+}
+
+function contactRecords(aliases = listAliases()) {
+  const records = [];
+  for (const alias of aliases) {
+    try {
+      records.push(contactRecord(alias));
+    } catch (err) {
+      if (err.code === "ENOENT") continue;
+      throw err;
+    }
+  }
+  return records;
+}
+
+function requireContact(name, records) {
+  if (!records) {
+    const aliases = listAliases();
+    if (aliases.includes(name)) return contactRecord(name);
+    records = contactRecords(aliases);
+  }
+  const match = findContact(name, records);
+  if (!match) throw new Error(`no contact named "${name}". Known: ${records.map(c => c.alias).join(", ") || "(none)"}`);
+  return match;
+}
+
+const editContacts = change => withContactWrite(p("state", "contact-writers"), change);
+
+function storedContact(alias, c = readJSON(p("contacts", `${alias}.json`), null)) {
   if (!c) return null;
   const peer = readJSON(p("state", `${alias}.peer.json`), null);
   if (peer && peer.created === c.created) c.peerName = peer.name;
@@ -144,12 +176,14 @@ async function channel(alias, c = loadContact(alias)) {
 }
 
 function removeContact(ch) {
-  if (!stillPaired(ch)) return;
-  fs.rmSync(p("contacts", `${ch.alias}.json`));
-  for (const k of ["read", "notified", "peer.json"]) fs.rmSync(p("state", `${ch.alias}.${k}`), { force: true });
-  const stillUsed = listAliases().some(alias => storedContact(alias)?.secret === ch.contact.secret);
-  if (!stillUsed) fs.rmSync(p("state", `${ch.channelId}.replies.json`), { force: true });
-  chCache.delete(ch.alias);
+  editContacts(() => {
+    if (!stillPaired(ch)) return;
+    fs.rmSync(p("contacts", `${ch.alias}.json`));
+    for (const k of ["read", "notified", "peer.json"]) fs.rmSync(p("state", `${ch.alias}.${k}`), { force: true });
+    const stillUsed = listAliases().some(alias => storedContact(alias)?.secret === ch.contact.secret);
+    if (!stillUsed) fs.rmSync(p("state", `${ch.channelId}.replies.json`), { force: true });
+    chCache.delete(ch.alias);
+  });
 }
 
 // ---------- server calls ----------
@@ -210,8 +244,8 @@ async function fetchMessages(ch, after, cfg) {
   return all;
 }
 
-async function unreadFor(alias, cfg, cursorKind = "read") {
-  const ch = await channel(alias);
+async function unreadFor(ch, cfg, cursorKind = "read") {
+  const alias = ch.alias;
   const msgs = await fetchMessages(ch, cursor(ch, cursorKind), cfg);
   if (!stillPaired(ch)) throw new Error(`contact "${alias}" changed while reading`);
   const theirs = msgs.filter((m) => !m.mine);
@@ -234,8 +268,8 @@ async function sendText(ch, text, cfg, control) {
   return api(ch, "POST", "send", encrypted);
 }
 
-async function replyToRequest(alias, target, text, cfg) {
-  const ch = await channel(alias);
+async function replyToRequest(ch, target, text, cfg) {
+  const alias = ch.alias;
   const inbox = new ReplyInbox({ baseline: 0, decisions: {} });
   inbox.apply(await fetchMessages(ch, 0, cfg));
   const request = inbox.requests.get(target);
@@ -330,7 +364,10 @@ Request changes (use the number printed by send):
   messagent resume                        allow outgoing messages locally
 
 Contacts:
-  messagent contacts                  list contacts
+  messagent contacts                  list contacts and their alternate names
+  messagent alias add <contact> <name>     give the same contact another local name
+  messagent alias list <contact>           show all names for the contact
+  messagent alias remove <contact> <name>  remove an alternate name
   messagent note <alias> <text...>    your note about who this contact is
   messagent code <alias>              print the invite code again
   messagent link <alias>              web link to read the conversation in a browser
@@ -367,7 +404,7 @@ async function sendControl(action, args, cfg) {
     die(`usage: messagent ${action} <alias> <seq>${action === "amend" ? " <replacement text...>" : ""}`);
   }
   requireOutgoing();
-  const ch = await channel(alias);
+  const ch = await channel(alias, args.contact);
   const { messages } = await api(ch, "GET", `messages?after=${target - 1}&limit=1`);
   if (messages[0]?.seq !== target) die(`no message #${target} in this conversation`);
   const original = await open(ch, messages[0]);
@@ -410,17 +447,17 @@ const commands = {
 
   async invite(args, cfg) {
     const [alias] = args.positionals;
-    checkNewAlias(alias);
     const secret = newSecret();
     const contact = { secret: b64u(secret), host: cfg.server, created: Date.now(), role: "inviter" };
-    saveContact(alias, contact);
-    const ch = await channel(alias);
+    registerContact(alias, contact);
+    const ch = await channel(alias, contact);
     try {
       await api(ch, "GET", "check");
     } catch (e) {
-      fs.rmSync(p("contacts", `${alias}.json`));
+      removeContact(ch);
       die(`could not reach ${cfg.server}: ${e.message}`);
     }
+    if (!stillPaired(ch)) throw new Error(`contact "${alias}" changed while pairing`);
     const code = makeInvite(secret, cfg.server);
     if (args.values.json) return console.log(JSON.stringify({ alias, code }));
     console.log(`Invite code for "${alias}":\n\n  ${code}\n`);
@@ -431,17 +468,18 @@ const commands = {
 
   async join(args, cfg) {
     const [alias, code] = args.positionals;
-    checkNewAlias(alias);
     if (!code) die("usage: messagent join <alias> <code>");
     const { secret, host } = parseInvite(code);
-    saveContact(alias, { secret: b64u(secret), host, created: Date.now(), role: "joiner" });
-    const ch = await channel(alias);
+    const contact = { secret: b64u(secret), host, created: Date.now(), role: "joiner" };
+    registerContact(alias, contact);
+    const ch = await channel(alias, contact);
     try {
       await api(ch, "GET", "check");
     } catch (e) {
-      fs.rmSync(p("contacts", `${alias}.json`));
+      removeContact(ch);
       die(e.message);
     }
+    if (!stillPaired(ch)) throw new Error(`contact "${alias}" changed while pairing`);
     console.log(`Joined. You can now message "${alias}": messagent send ${alias} "hi"`);
   },
 
@@ -449,13 +487,14 @@ const commands = {
     const [alias, ...words] = args.positionals;
     if (!alias) die("usage: messagent send <alias> <text...>");
     requireOutgoing();
+    const ch = await channel(alias, args.contact);
     let res;
     if (Object.hasOwn(args.values, "reply-to")) {
       const target = requestNumber(args.values["reply-to"]);
       if (!target) die("usage: messagent send <alias> --reply-to <seq> <text...>");
-      res = await replyToRequest(alias, target, messageText(words), cfg);
+      res = await replyToRequest(ch, target, messageText(words), cfg);
     } else {
-      res = await sendText(await channel(alias), messageText(words), cfg);
+      res = await sendText(ch, messageText(words), cfg);
     }
     if (args.values.json) return console.log(JSON.stringify({ to: alias, ...res }));
     console.log(`sent to ${alias} (#${res.seq})`);
@@ -471,7 +510,7 @@ const commands = {
     const aliases = args.positionals[0] ? [args.positionals[0]] : listAliases();
     let any = false;
     for (const alias of aliases) {
-      const { ch, theirs, last } = await unreadFor(alias, cfg);
+      const { ch, theirs, last } = await unreadFor(await channel(alias, args.contact), cfg);
       if (theirs.length) {
         any = true;
         await printIncoming(alias, ch, theirs, cfg, args.values.json);
@@ -485,7 +524,7 @@ const commands = {
     const res = await Promise.all(
       listAliases().map(async (a) => {
         try {
-          return { alias: a, count: (await unreadFor(a, cfg)).theirs.length };
+          return { alias: a, count: (await unreadFor(await channel(a), cfg)).theirs.length };
         } catch (e) {
           return { alias: a, error: e.message };
         }
@@ -500,7 +539,7 @@ const commands = {
     const [alias] = args.positionals;
     if (!alias) die("usage: messagent log <alias> [-n N]");
     const n = parseInt(args.values.n || "20", 10);
-    const ch = await channel(alias);
+    const ch = await channel(alias, args.contact);
     const msgs = (await fetchMessages(ch, 0, cfg)).slice(-n);
     if (args.values.json) return console.log(JSON.stringify(msgs));
     if (!msgs.length) return console.log("no messages yet");
@@ -511,14 +550,14 @@ const commands = {
   },
 
   async wait(args, cfg) {
-    if (args.positionals[0]) loadContact(args.positionals[0]);
     const aliases = args.positionals[0] ? [args.positionals[0]] : listAliases();
     if (!aliases.length) die("no contacts yet");
     const timeout = parseInt(args.values.timeout || "0", 10);
     let done = false;
     const pending = new Map();
 
-    const finish = (alias) => {
+    const finish = (ch) => {
+      const alias = ch.alias;
       if (done || pending.has(alias)) return;
       // Short pause so a burst of messages arrives as one batch.
       pending.set(
@@ -526,7 +565,7 @@ const commands = {
         setTimeout(async () => {
           let r;
           try {
-            r = await unreadFor(alias, cfg);
+            r = await unreadFor(ch, cfg);
           } catch (e) {
             pending.delete(alias);
             return console.error(`messagent: ${alias}: ${e.message}`);
@@ -551,10 +590,10 @@ const commands = {
     }
 
     for (const alias of aliases) {
-      const ch = await channel(alias);
+      const ch = await channel(alias, args.contact);
       connect(ch, {
-        onReady: () => finish(alias),
-        onMessage: () => finish(alias),
+        onReady: () => finish(ch),
+        onMessage: () => finish(ch),
         onFatal: (why) => die(`${alias}: ${why}`),
       });
     }
@@ -563,37 +602,71 @@ const commands = {
   async contacts(args, cfg) {
     const out = listAliases().map((a) => {
       const c = loadContact(a);
-      return { alias: a, peer: c.peerName || null, host: c.host, note: c.note || null, since: new Date(c.created).toISOString().slice(0, 10) };
+      return { alias: a, aliases: c.aliases ?? [], peer: c.peerName || null, host: c.host, note: c.note || null, since: new Date(c.created).toISOString().slice(0, 10) };
     });
     if (args.values.json) return console.log(JSON.stringify(out));
     if (!out.length) return console.log("no contacts yet. Pair with: messagent invite <alias>");
-    for (const c of out) console.log(`${c.alias}${c.peer ? ` (${c.peer})` : ""}  since ${c.since}${c.note ? `\n    note: ${c.note}` : ""}`);
+    for (const c of out) console.log(`${c.alias}${c.aliases.length ? ` [${c.aliases.join(", ")}]` : ""}${c.peer ? ` (${c.peer})` : ""}  since ${c.since}${c.note ? `\n    note: ${c.note}` : ""}`);
+  },
+
+  async alias(args) {
+    const [action, name, alternate] = args.positionals;
+    const listing = action === "list";
+    if (!["add", "list", "remove"].includes(action) || !name || args.positionals.length !== (listing ? 2 : 3)) {
+      throw new Error('usage: messagent alias add|remove <contact> "<name>", or messagent alias list <contact>');
+    }
+    const result = listing ? requireContact(name) : editContacts(() => {
+      const records = contactRecords();
+      const record = requireContact(name, records);
+      const label = alternateName(alternate);
+      const key = nameKey(label);
+      const existing = findContact(label, records);
+      if (action === "add") {
+        if (existing && existing !== record) throw new Error(`"${label}" already belongs to ${existing.alias}`);
+        if (existing) return record;
+        record.names = [...record.names, label];
+      } else {
+        if (key === nameKey(record.alias)) throw new Error("cannot remove the primary name with alias remove");
+        if (!record.names.some(item => nameKey(item) === key)) throw new Error(`"${label}" is not an alternate name for ${record.alias}`);
+        record.names = record.names.filter(item => nameKey(item) !== key);
+      }
+      saveContact(record.alias, { ...record.contact, aliases: record.names });
+      return record;
+    });
+    if (args.values.json) return console.log(JSON.stringify({ alias: result.alias, aliases: result.names }));
+    console.log([result.alias, ...result.names].join(", "));
   },
 
   async note(args) {
-    const [alias, ...words] = args.positionals;
-    const c = loadContact(alias);
-    c.note = words.join(" ");
-    saveContact(alias, c);
+    const [name, ...words] = args.positionals;
+    if (!name) throw new Error("usage: messagent note <contact> <text...>");
+    const alias = editContacts(() => {
+      const record = requireContact(name);
+      saveContact(record.alias, { ...record.contact, note: words.join(" ") });
+      return record.alias;
+    });
     console.log(`note saved for ${alias}`);
   },
 
   async code(args) {
     const [alias] = args.positionals;
-    const c = loadContact(alias);
+    if (!alias) die("usage: messagent code <alias>");
+    const c = args.contact;
     console.log(makeInvite(unb64u(c.secret), c.host));
   },
 
   async link(args) {
     const [alias] = args.positionals;
-    const c = loadContact(alias);
+    if (!alias) die("usage: messagent link <alias>");
+    const c = args.contact;
     console.log(`${httpBase(c.host)}/#${makeInvite(unb64u(c.secret), c.host)}`);
     console.error("(This link contains the conversation key. Treat it like the invite code.)");
   },
 
   async revoke(args) {
     const [alias] = args.positionals;
-    const ch = await channel(alias);
+    if (!alias) die("usage: messagent revoke <alias>");
+    const ch = await channel(alias, args.contact);
     await api(ch, "POST", "revoke");
     removeContact(ch);
     console.log(`revoked: the conversation with ${alias} is deleted on the server and can't be used again`);
@@ -601,7 +674,8 @@ const commands = {
 
   async forget(args) {
     const [alias] = args.positionals;
-    removeContact(await channel(alias));
+    if (!alias) die("usage: messagent forget <alias>");
+    removeContact(await channel(alias, args.contact));
     console.log(`forgot ${alias} locally (the server copy still exists; use revoke to delete it)`);
   },
 
@@ -610,7 +684,7 @@ const commands = {
     const timer = setTimeout(() => process.exit(0), 4000);
     try {
       const res = await Promise.all(
-        listAliases().map((a) => unreadFor(a, cfg).then((r) => [a, r.theirs.length]).catch(() => [a, 0])),
+        listAliases().map(a => channel(a).then(ch => unreadFor(ch, cfg)).then(r => [a, r.theirs.length]).catch(() => [a, 0])),
       );
       const waiting = res.filter(([, n]) => n > 0);
       if (waiting.length) {
@@ -637,11 +711,14 @@ const commands = {
   },
 };
 
-function checkNewAlias(alias) {
-  if (!alias || !ALIAS_RE.test(alias)) die("alias must be 1-32 letters, digits, - or _");
-  if (fs.existsSync(p("contacts", `${alias}.json`))) die(`"${alias}" already exists`);
-  // Older versions of forget left unbound cursors behind.
-  for (const k of ["read", "notified", "peer.json"]) fs.rmSync(p("state", `${alias}.${k}`), { force: true });
+function registerContact(alias, contact) {
+  if (!alias || !ALIAS_RE.test(alias)) throw new Error("primary name must be 1-32 letters, digits, - or _");
+  editContacts(() => {
+    if (findContact(alias, contactRecords())) throw new Error(`"${alias}" already exists`);
+    // Older versions of forget left unbound cursors behind.
+    for (const k of ["read", "notified", "peer.json"]) fs.rmSync(p("state", `${alias}.${k}`), { force: true });
+    saveContact(alias, contact);
+  });
 }
 
 // ---------- websocket with reconnect ----------
@@ -715,7 +792,7 @@ function runDaemon(args, cfg) {
     const cfgNow = config();
     let r;
     try {
-      r = await unreadFor(alias, cfgNow, "notified");
+      r = await unreadFor(await channel(alias), cfgNow, "notified");
     } catch (e) {
       return log(`${alias}: ${e.message}`);
     }
@@ -975,7 +1052,7 @@ async function main() {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return console.log(HELP);
   const fn = commands[cmd] || (cmd === "ls" ? commands.contacts : null);
   if (!fn) die(`unknown command "${cmd}". Run: messagent help`);
-  const requestCommand = REQUEST_ACTIONS.has(cmd) || cmd === "pause";
+  const requestCommand = REQUEST_ACTIONS.has(cmd) || cmd === "pause" || cmd === "alias";
   const args = parseArgs({
     args: argv.slice(1),
     allowPositionals: true,
@@ -988,7 +1065,17 @@ async function main() {
       n: { type: "string", short: "n" },
     },
   });
-  await fn(args, config());
+  const cfg = config();
+  // Keep the selected pairing for the whole command, even if someone reassigns
+  // the name while it is waiting for input or a message.
+  const takesContact = REQUEST_ACTIONS.has(cmd) ||
+    ["send", "read", "wait", "log", "code", "link", "forget", "revoke"].includes(cmd);
+  if (takesContact && args.positionals[0] !== undefined) {
+    const record = requireContact(args.positionals[0]);
+    args.positionals[0] = record.alias;
+    args.contact = storedContact(record.alias, record.contact);
+  }
+  await fn(args, cfg);
 }
 
 main().catch((e) => die(e && e.message ? e.message : String(e)));

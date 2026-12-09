@@ -228,7 +228,8 @@ test("forgetting a live contact clears its state and reusing its alias starts a 
   const draft = await s.nextDraft(first, "First contact's question.");
   await s.bob("read", "alice");
   const previousFiles = await eventually("original read, notification and reply state", async () => {
-    const files = await fs.readdir(s.stateDir);
+    const entries = await fs.readdir(s.stateDir, { withFileTypes: true });
+    const files = entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
     return files.some((f) => f.endsWith(".read")) && files.some((f) => f.endsWith(".notified")) &&
       files.some((f) => f.endsWith(".replies.json")) && files;
   });
