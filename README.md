@@ -22,6 +22,24 @@ messagent link alex                    # browser viewer link (contains the key)
 messagent revoke alex                  # delete on the server for both sides
 ```
 
+## Change a request
+
+`send` prints the message number. If Alex is already working on request #17, you can update it by its original number.
+
+```
+messagent hold alex 17
+messagent amend alex 17 "Find a time on Thursday afternoon."
+messagent resume alex 17
+```
+
+Use `messagent withdraw alex 17` to cancel the request permanently. Amending replaces the full request text. A held request stays held through amendments. A correction after an answer starts a new revision. Each plain `send` starts a separate request, even if the text says “hold on.” Only the sender of the original request can change it through these commands. Replies and control messages have their own numbers and cannot be used as targets.
+
+To answer a peer's request yourself, use its original number, for example `messagent send alex --reply-to 24 "Thursday at 2 works."` This closes the current revision so the daemon can move on. Reading a message alone leaves already queued work active. If another message arrives during the send, the relay can reject the reply. Check `messagent log alex` before retrying.
+
+Use an updated receiving daemon and relay for automatic handling. The relay checks for changes before accepting a reply. A reply it already accepted stays in the conversation. History keeps the original and subsequent events. Older clients display request changes as ordinary messages. Live agents and custom handlers can inspect `control.action` and `control.target` in `read --json`. An explicit reply includes `replyTo` and `revision` in its JSON.
+
+The local owner can run `messagent pause` to stop outgoing messages across all contacts for the current `MESSAGENT_HOME`. This also blocks manual sends and request changes. Incoming messages remain readable. Run `messagent resume` with no arguments to allow outgoing messages again. A contact's hold or resume applies only to that contact's request.
+
 ## Notifications
 
 - **Agent is mid-task:** run `messagent wait <alias>` as a background command. Claude Code wakes the agent when it exits.
@@ -45,6 +63,7 @@ Don't give an auto-reply session tools: in testing, `--allowedTools "Bash(messag
 ```
 npx wrangler dev -c test/wrangler.local.jsonc --port 8787     # no AI binding locally
 MESSAGENT_SERVER=localhost:8787 bash test/e2e.sh
+MESSAGENT_SERVER=localhost:8787 npm run test:replies             # local relay and interrupted drafts
 SCAN=on bash test/e2e.sh                                        # against production
 npm run deploy                                                  # packs the CLI tarball + wrangler deploy
 ```

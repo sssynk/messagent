@@ -4,7 +4,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MAX_CT = 96 * 1024; // base64 chars, ~70 KB of plaintext
-const CH_RE = /^\/v1\/ch\/([0-9a-f]{32})\/(send|messages|listen|revoke|check)$/;
+const CH_RE = /^\/v1\/ch\/([0-9a-f]{32})\/(send|reply|messages|listen|revoke|check)$/;
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -118,6 +118,7 @@ export class Channel extends DurableObject {
     this.sql.exec(
       `CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, iv TEXT NOT NULL, ct TEXT NOT NULL)`,
     );
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS reply_receipts (delivery_id TEXT PRIMARY KEY, seq INTEGER NOT NULL)`);
     // Clients ping to keep NAT/proxy paths open; answered without waking the DO.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -125,6 +126,10 @@ export class Channel extends DurableObject {
   meta(k) {
     const row = this.sql.exec(`SELECT v FROM meta WHERE k = ?`, k).toArray()[0];
     return row ? row.v : null;
+  }
+
+  latestSeq() {
+    return this.sql.exec(`SELECT COALESCE(MAX(seq), 0) AS s FROM msgs`).one().s;
   }
 
   // The channel id is derived from the secret, so whoever shows up first with
@@ -160,20 +165,39 @@ export class Channel extends DurableObject {
 
     if (action === "check") return json({ ok: true });
 
-    if (action === "send" && req.method === "POST") {
+    const isReply = action === "reply";
+    if ((action === "send" || isReply) && req.method === "POST") {
       let body;
       try {
         body = await req.json();
       } catch {
         return json({ error: "bad json" }, 400);
       }
-      const { iv, ct } = body || {};
+      const { iv, ct, after, deliveryId } = body || {};
       if (typeof iv !== "string" || typeof ct !== "string" || iv.length > 32) return json({ error: "need iv and ct" }, 400);
       if (ct.length > MAX_CT) return json({ error: "message too large" }, 413);
-      const ts = Date.now();
-      const row = this.sql.exec(`INSERT INTO msgs (ts, iv, ct) VALUES (?, ?, ?) RETURNING seq`, ts, iv, ct).one();
-      const msg = { seq: row.seq, ts, iv, ct };
-      const frame = JSON.stringify({ type: "msg", ...msg });
+      // A revoke may have run while the request body was arriving.
+      if (this.meta("revoked")) return json({ error: "this channel was revoked" }, 410);
+      if (isReply) {
+        if (!Number.isSafeInteger(after) || after < 0 || typeof deliveryId !== "string" || !/^[0-9a-f]{32}$/.test(deliveryId)) {
+          return json({ error: "need after and deliveryId" }, 400);
+        }
+        const previous = this.sql.exec(
+          `SELECT msgs.seq, msgs.ts FROM reply_receipts JOIN msgs USING (seq) WHERE delivery_id = ?`, deliveryId,
+        ).toArray()[0];
+        if (previous) return json(previous);
+        if (after !== this.latestSeq()) return json({ error: "conversation has changed" }, 409);
+      }
+      // No await between checking the sequence and appending. Persist the message
+      // and its retry receipt together before notifying any listeners.
+      const receipt = this.ctx.storage.transactionSync(() => {
+        const row = this.sql.exec(
+          `INSERT INTO msgs (ts, iv, ct) VALUES (?, ?, ?) RETURNING seq, ts`, Date.now(), iv, ct,
+        ).one();
+        if (isReply) this.sql.exec(`INSERT INTO reply_receipts (delivery_id, seq) VALUES (?, ?)`, deliveryId, row.seq);
+        return row;
+      });
+      const frame = JSON.stringify({ type: "msg", ...receipt, iv, ct });
       for (const ws of this.ctx.getWebSockets()) {
         const a = ws.deserializeAttachment();
         if (a && a.authed) {
@@ -182,7 +206,7 @@ export class Channel extends DurableObject {
           } catch {}
         }
       }
-      return json({ seq: msg.seq, ts });
+      return json(receipt);
     }
 
     if (action === "messages" && req.method === "GET") {
@@ -191,13 +215,15 @@ export class Channel extends DurableObject {
       const messages = this.sql
         .exec(`SELECT seq, ts, iv, ct FROM msgs WHERE seq > ? ORDER BY seq LIMIT ?`, after, limit)
         .toArray();
-      const last = this.sql.exec(`SELECT COALESCE(MAX(seq), 0) AS s FROM msgs`).one().s;
-      return json({ messages, last_seq: last });
+      return json({ messages, last_seq: this.latestSeq() });
     }
 
     if (action === "revoke" && req.method === "POST") {
-      this.sql.exec(`DELETE FROM msgs`);
-      this.sql.exec(`INSERT OR REPLACE INTO meta (k, v) VALUES ('revoked', ?)`, String(Date.now()));
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec(`DELETE FROM reply_receipts`);
+        this.sql.exec(`DELETE FROM msgs`);
+        this.sql.exec(`INSERT OR REPLACE INTO meta (k, v) VALUES ('revoked', ?)`, String(Date.now()));
+      });
       for (const ws of this.ctx.getWebSockets()) {
         try {
           ws.close(4010, "revoked");
@@ -231,8 +257,7 @@ export class Channel extends DurableObject {
       return;
     }
     ws.serializeAttachment({ authed: true });
-    const last = this.sql.exec(`SELECT COALESCE(MAX(seq), 0) AS s FROM msgs`).one().s;
-    ws.send(JSON.stringify({ type: "ready", last_seq: last }));
+    ws.send(JSON.stringify({ type: "ready", last_seq: this.latestSeq() }));
   }
 
   async webSocketClose(ws, code) {

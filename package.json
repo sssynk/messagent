@@ -20,6 +20,7 @@
     "dev": "wrangler dev --port 8787",
     "deploy": "npm run pack && wrangler deploy",
     "test": "bash test/e2e.sh",
+    "test:replies": "node --test test/*.test.js",
     "pack": "npm pack --silent && mv messagent-*.tgz public/messagent.tgz"
   },
   "license": "MIT",
