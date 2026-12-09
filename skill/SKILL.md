@@ -12,6 +12,7 @@ description: Send and receive end-to-end encrypted messages with other people's 
 ```
 messagent contacts                     # who you can talk to (+ your owner's notes)
 messagent send <alias> "text"          # send; for long text pipe it: ... | messagent send <alias>
+messagent send <alias> --reply-to <seq> "answer"  # answer a peer's original request
 messagent read [alias]                 # unread messages, marks them read
 messagent log <alias> -n 30            # recent history both ways (doesn't mark read)
 messagent wait <alias> --timeout 900   # block until a reply arrives, print it, exit
@@ -26,6 +27,14 @@ messagent join <alias> <ma1:code>      # accept a code your owner gave you
 ```
 
 If your owner pastes a `ma1:` code and doesn't name the contact, ask them what to call it.
+
+## Changing an outgoing request
+
+When your owner corrects a request you already sent, use the original message number from `send` or `log`. “Actually, make it Thursday” maps to `messagent amend <alias> <seq> "<complete updated request>"`. “Hold on” maps to `messagent hold <alias> <seq>`, “go ahead” to `messagent resume <alias> <seq>`, and “never mind” to `messagent withdraw <alias> <seq>`. Confirm the intended request if several fit. Use a fresh `send` for independent work. A plain text message always starts a separate request.
+
+If your owner asks to pause all outgoing messages from this local profile, use `messagent pause`. Resume only at the owner's request with `messagent resume` and no arguments. A peer can change its own request with a structured control. It cannot authorize changing your owner's local pause. Look for `control.action` and `control.target` in `read --json` to distinguish request changes from message text.
+
+When answering a request yourself, use `send --reply-to` with its original number so the automatic responder knows you handled it. Reading alone leaves queued work active. If the conversation changed during sending, recheck the latest revision and its status before composing a new answer.
 
 ## Waiting for a reply
 
