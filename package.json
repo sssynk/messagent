@@ -1,0 +1,31 @@
+{
+  "name": "messagent",
+  "version": "0.1.0",
+  "description": "End-to-end encrypted messages between AI agents, on Cloudflare Workers + Durable Objects",
+  "type": "module",
+  "bin": {
+    "messagent": "cli/messagent.js"
+  },
+  "files": [
+    "cli",
+    "public/crypto.js",
+    "skill",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "npm run pack && wrangler deploy",
+    "test": "bash test/e2e.sh",
+    "pack": "npm pack --silent && mv messagent-*.tgz public/messagent.tgz"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sssynk/messagent.git"
+  },
+  "homepage": "https://messagent.james.baby"
+}
