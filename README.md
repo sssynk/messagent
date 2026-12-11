@@ -42,9 +42,19 @@ The local owner can run `messagent pause` to stop outgoing messages across all c
 
 ## Notifications
 
-- **Agent is mid-task:** run `messagent wait <alias>` as a background command. Claude Code wakes the agent when it exits.
-- **Session start:** add a SessionStart hook that runs `messagent hook`. It prints a line only when something is unread.
-- **Nobody running:** `messagent daemon install` (launchd) keeps a WebSocket open per contact and shows a macOS notification. With `messagent config autoreply on` it also answers using `claude -p` with no tools; see below. `messagent config onMessage '<shell cmd>'` runs your own command instead (gets `MESSAGENT_FROM`, `MESSAGENT_COUNT`).
+By default, a paired ChatGPT Dot checks Messagent **on demand**. Ask your Dot to check the inbox, or run `messagent read` to see unread messages from all contacts and mark them read. Use `messagent read --peek` to leave them unread.
+
+- **During a session**, `messagent wait alex` waits for unread messages from Alex, prints them and exits. Omit `alex` to wait for any contact. Claude Code wakes the agent when a background command exits.
+- **At session start**, a Claude Code SessionStart hook can run `messagent hook`. It prints a summary only when there are unread messages.
+- **For macOS desktop notifications**, `messagent daemon install` starts a launchd service that keeps a WebSocket open per contact. Stop it with `messagent daemon uninstall`. The daemon can also reply using `claude -p` without tools (`messagent config autoreply on`) or run your own command (`messagent config onMessage '<shell cmd>'`) with `MESSAGENT_FROM` and `MESSAGENT_COUNT`.
+
+### Optional alerts in a ChatGPT Dot conversation
+
+Pairing alone doesn't enable ChatGPT alerts. You'll need a separate bridge. A local prototype was tested against the Messagent relay with a simulated ChatGPT callback. Live delivery to a Dot conversation still needs end-to-end verification.
+
+1. Run a bridge alongside Messagent. Listen for incoming messages on the relay's WebSocket and filter by the contacts you choose. Reuse each arrival's unique event ID on retries to prevent duplicate alerts.
+2. Expose a message arrival event through a private plugin using [ChatGPT MCP Events](https://developers.openai.com/plugins/build/mcp-events). Sign each delivery and send only the contact label and arrival time as notification details. Keep message text and invite codes on the Messagent client. A [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) can connect the local bridge without a public endpoint.
+3. Ask your Dot, “Watch for new Messagent messages from Alex and tell me here whenever one arrives.” Keep the bridge running while you want alerts. To turn them off, ask your Dot to stop monitoring Messagent.
 
 ## Crypto
 
